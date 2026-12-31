@@ -1,4 +1,4 @@
-const CACHE_NAME = 'devil-roulette-20261227164053';
+const CACHE_NAME = 'devil-roulette-20261231214258';
 
 const CORE_ASSETS = [
   './',
@@ -14,17 +14,19 @@ const CORE_ASSETS = [
   './icons/favicon-32.png'
 ];
 
+const NETWORK_FIRST_FILES = {
+  'index.html': true,
+  'index.js': true,
+  'index.wasm': true,
+  'index.data': true,
+  'manifest.webmanifest': true
+};
+
 self.addEventListener('install', function (event) {
   event.waitUntil(
     caches.open(CACHE_NAME).then(function (cache) {
-      return Promise.all(CORE_ASSETS.map(function (url) {
-        return fetch(new Request(url, { cache: 'reload' })).then(function (res) {
-          if (!res || !res.ok) return null;
-          return cache.put(url, res.clone());
-        }).catch(function () {
-          return null;
-        });
-      }));
+      // Atomic install: any failed asset rejects install and keeps old SW.
+      return cache.addAll(CORE_ASSETS);
     }).then(function () {
       return self.skipWaiting();
     })
@@ -35,8 +37,10 @@ self.addEventListener('activate', function (event) {
   event.waitUntil(
     caches.keys().then(function (keys) {
       return Promise.all(keys.map(function (key) {
-        if (key === CACHE_NAME) return null;
-        return caches.delete(key);
+        if (key.startsWith('devil-roulette-') && key !== CACHE_NAME) {
+          return caches.delete(key);
+        }
+        return null;
       }));
     }).then(function () {
       return self.clients.claim();
@@ -44,10 +48,59 @@ self.addEventListener('activate', function (event) {
   );
 });
 
-function offlineShell() {
-  return caches.match('./index.html').then(function (cached) {
-    if (cached) return cached;
-    return caches.match('./');
+function offlineNavigation() {
+  return caches.open(CACHE_NAME).then(function (cache) {
+    return cache.match('./index.html').then(function (hit) {
+      if (hit) return hit;
+      return cache.match('./');
+    });
+  }).then(function (res) {
+    if (res) return res;
+    return new Response('Offline', { status: 503, statusText: 'Offline' });
+  }).catch(function () {
+    return new Response('Offline', { status: 503, statusText: 'Offline' });
+  });
+}
+
+function networkFirst(req, cacheKey, isNav) {
+  return fetch(req).then(function (res) {
+    if (res && res.ok) {
+      var copy = res.clone();
+      var copyIndex = res.clone();
+      caches.open(CACHE_NAME).then(function (cache) {
+        cache.put(cacheKey, copy).catch(function () {});
+        if (isNav) cache.put('./index.html', copyIndex).catch(function () {});
+      }).catch(function () {});
+      return res;
+    }
+    return caches.open(CACHE_NAME).then(function (cache) {
+      return cache.match(req).then(function (hit) {
+        if (hit) return hit;
+        if (isNav) return offlineNavigation();
+        return cache.match(cacheKey).then(function (h2) {
+          return h2 || offlineNavigation();
+        });
+      });
+    }).catch(function () {
+      return isNav ? offlineNavigation() : fetch(req);
+    });
+  }).catch(function () {
+    if (!isNav) {
+      return caches.open(CACHE_NAME).then(function (cache) {
+        return cache.match(cacheKey);
+      }).then(function (hit) {
+        return hit || offlineNavigation();
+      }).catch(function () {
+        return offlineNavigation();
+      });
+    }
+    return caches.open(CACHE_NAME).then(function (cache) {
+      return cache.match(req).then(function (hit) {
+        return hit || offlineNavigation();
+      });
+    }).catch(function () {
+      return offlineNavigation();
+    });
   });
 }
 
@@ -63,45 +116,38 @@ self.addEventListener('fetch', function (event) {
   }
   if (url.origin !== self.location.origin) return;
 
-  if (req.mode === 'navigate') {
-    event.respondWith(
-      fetch(req).then(function (res) {
-        if (res && res.ok) {
-          var copy = res.clone();
-          caches.open(CACHE_NAME).then(function (cache) {
-            cache.put('./index.html', copy).catch(function () {});
-          });
-          return res;
-        }
-        return offlineShell();
-      }).catch(function () {
-        return offlineShell();
-      })
-    );
+  var scopePath = new URL(self.registration.scope).pathname;
+  if (url.pathname.indexOf(scopePath) !== 0) return; // outside scope: do not touch
+
+  var isNav = (req.mode === 'navigate');
+  var rel = url.pathname.slice(scopePath.length);
+  var coreRel = './' + rel;
+
+  if (isNav) {
+    event.respondWith(networkFirst(req, './index.html', true));
     return;
   }
 
+  if (Object.prototype.hasOwnProperty.call(NETWORK_FIRST_FILES, rel) && rel.length > 0) {
+    event.respondWith(networkFirst(req, coreRel, false));
+    return;
+  }
+
+  // Remaining in-scope resources: cache-first in the current bucket, network fill on miss.
   event.respondWith(
-    caches.match(req).then(function (cached) {
-      if (cached) {
-        fetch(req).then(function (res) {
+    caches.open(CACHE_NAME).then(function (cache) {
+      return cache.match(req).then(function (cached) {
+        if (cached) return cached;
+        return fetch(req).then(function (res) {
           if (res && res.ok) {
-            caches.open(CACHE_NAME).then(function (cache) {
-              cache.put(req, res.clone()).catch(function () {});
-            });
-          }
-        }).catch(function () {});
-        return cached;
-      }
-      return fetch(req).then(function (res) {
-        if (res && res.ok) {
-          var copy = res.clone();
-          caches.open(CACHE_NAME).then(function (cache) {
+            var copy = res.clone();
             cache.put(req, copy).catch(function () {});
-          });
-        }
-        return res;
+          }
+          return res;
+        });
       });
+    }).catch(function () {
+      return fetch(req);
     })
   );
 });
