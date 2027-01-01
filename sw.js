@@ -1,4 +1,4 @@
-const CACHE_NAME = 'devil-roulette-20261231214258';
+const CACHE_NAME = 'devil-roulette-20270101200126';
 
 const CORE_ASSETS = [
   './',
