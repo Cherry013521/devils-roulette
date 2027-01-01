@@ -1,4 +1,7 @@
-const CACHE_NAME = 'devil-roulette-20261231214258';
+// Legacy M4 snapshot service worker: isolated cache namespace + cache-first
+// so opening /legacy/ is instant and never fights the current root SW cache.
+const CACHE_NAME = 'dr-legacy-20261231214258';
+const OLD_LEGACY_CACHE = 'devil-roulette-20261231214258';
 
 const CORE_ASSETS = [
   './',
@@ -14,18 +17,9 @@ const CORE_ASSETS = [
   './icons/favicon-32.png'
 ];
 
-const NETWORK_FIRST_FILES = {
-  'index.html': true,
-  'index.js': true,
-  'index.wasm': true,
-  'index.data': true,
-  'manifest.webmanifest': true
-};
-
 self.addEventListener('install', function (event) {
   event.waitUntil(
     caches.open(CACHE_NAME).then(function (cache) {
-      // Atomic install: any failed asset rejects install and keeps old SW.
       return cache.addAll(CORE_ASSETS);
     }).then(function () {
       return self.skipWaiting();
@@ -37,7 +31,7 @@ self.addEventListener('activate', function (event) {
   event.waitUntil(
     caches.keys().then(function (keys) {
       return Promise.all(keys.map(function (key) {
-        if (key.startsWith('devil-roulette-') && key !== CACHE_NAME) {
+        if ((key.indexOf('dr-legacy-') === 0 || key === OLD_LEGACY_CACHE) && key !== CACHE_NAME) {
           return caches.delete(key);
         }
         return null;
@@ -62,45 +56,28 @@ function offlineNavigation() {
   });
 }
 
-function networkFirst(req, cacheKey, isNav) {
-  return fetch(req).then(function (res) {
-    if (res && res.ok) {
-      var copy = res.clone();
-      var copyIndex = res.clone();
-      caches.open(CACHE_NAME).then(function (cache) {
-        cache.put(cacheKey, copy).catch(function () {});
-        if (isNav) cache.put('./index.html', copyIndex).catch(function () {});
-      }).catch(function () {});
-      return res;
-    }
-    return caches.open(CACHE_NAME).then(function (cache) {
-      return cache.match(req).then(function (hit) {
-        if (hit) return hit;
-        if (isNav) return offlineNavigation();
-        return cache.match(cacheKey).then(function (h2) {
-          return h2 || offlineNavigation();
+function cacheFirst(req, cacheKey, isNav) {
+  return caches.open(CACHE_NAME).then(function (cache) {
+    return cache.match(req, { ignoreSearch: true }).then(function (hit) {
+      if (hit) return hit;
+      return cache.match(cacheKey).then(function (hit2) {
+        if (hit2) return hit2;
+        return fetch(req).then(function (res) {
+          if (res && res.ok) {
+            var copy = res.clone();
+            cache.put(cacheKey || req, copy).catch(function () {});
+            if (isNav) cache.put('./index.html', res.clone()).catch(function () {});
+          }
+          return res;
+        }).catch(function () {
+          if (isNav) return offlineNavigation();
+          return cache.match(cacheKey).then(function (h) { return h || Response.error(); });
         });
       });
-    }).catch(function () {
-      return isNav ? offlineNavigation() : fetch(req);
     });
   }).catch(function () {
-    if (!isNav) {
-      return caches.open(CACHE_NAME).then(function (cache) {
-        return cache.match(cacheKey);
-      }).then(function (hit) {
-        return hit || offlineNavigation();
-      }).catch(function () {
-        return offlineNavigation();
-      });
-    }
-    return caches.open(CACHE_NAME).then(function (cache) {
-      return cache.match(req).then(function (hit) {
-        return hit || offlineNavigation();
-      });
-    }).catch(function () {
-      return offlineNavigation();
-    });
+    if (isNav) return offlineNavigation();
+    return fetch(req);
   });
 }
 
@@ -117,37 +94,15 @@ self.addEventListener('fetch', function (event) {
   if (url.origin !== self.location.origin) return;
 
   var scopePath = new URL(self.registration.scope).pathname;
-  if (url.pathname.indexOf(scopePath) !== 0) return; // outside scope: do not touch
+  if (url.pathname.indexOf(scopePath) !== 0) return;
 
   var isNav = (req.mode === 'navigate');
   var rel = url.pathname.slice(scopePath.length);
   var coreRel = './' + rel;
 
   if (isNav) {
-    event.respondWith(networkFirst(req, './index.html', true));
+    event.respondWith(cacheFirst(req, './index.html', true));
     return;
   }
-
-  if (Object.prototype.hasOwnProperty.call(NETWORK_FIRST_FILES, rel) && rel.length > 0) {
-    event.respondWith(networkFirst(req, coreRel, false));
-    return;
-  }
-
-  // Remaining in-scope resources: cache-first in the current bucket, network fill on miss.
-  event.respondWith(
-    caches.open(CACHE_NAME).then(function (cache) {
-      return cache.match(req).then(function (cached) {
-        if (cached) return cached;
-        return fetch(req).then(function (res) {
-          if (res && res.ok) {
-            var copy = res.clone();
-            cache.put(req, copy).catch(function () {});
-          }
-          return res;
-        });
-      });
-    }).catch(function () {
-      return fetch(req);
-    })
-  );
+  event.respondWith(cacheFirst(req, coreRel, false));
 });
